@@ -192,3 +192,33 @@ body {
     max-height: 3.5rem;
   }
 }
+
+/* Scrollbar stylings for HUD panels */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 4px;
+}
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: rgba(6, 182, 212, 0.05);
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: rgba(6, 182, 212, 0.3);
+  border-radius: 2px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb:hover {
+  background: rgba(6, 182, 212, 0.5);
+}
+
+/* Emissive pulsing animations */
+@keyframes neon-pulse {
+  0%, 100% {
+    text-shadow: 0 0 4px rgba(6, 182, 212, 0.6), 0 0 10px rgba(6, 182, 212, 0.4);
+  }
+  50% {
+    text-shadow: 0 0 8px rgba(6, 182, 212, 0.8), 0 0 20px rgba(6, 182, 212, 0.6);
+  }
+}
+
+.neon-glow-text {
+  animation: neon-pulse 2s infinite ease-in-out;
+}
+

@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import dynamic from 'next/dynamic';
 import AgoraRTC, {
   useRTCClient,
   useLocalMicrophoneTrack,
@@ -17,11 +18,11 @@ import {
   AgentState,
   MessageSalStatus,
   TranscriptHelperMode,
+  TurnStatus,
   type TranscriptHelperItem,
   type UserTranscription,
   type AgentTranscription,
 } from 'agora-agent-client-toolkit';
-import { AgentVisualizer } from 'agora-agent-uikit';
 import { MicButtonWithVisualizer } from 'agora-agent-uikit/rtc';
 import { DEFAULT_AGENT_UID } from '@/lib/agora';
 import {
@@ -36,14 +37,16 @@ import {
   getConversationIssueSeverity,
   type ConnectionIssue,
 } from './ConversationErrorCard';
-import { ConnectionStatusPanel } from './ConnectionStatusPanel';
-import { QuickstartConversationLayout } from './QuickstartConversationLayout';
-import {
-  QuickstartPipelineMetrics,
-  type QuickstartAgentMetric,
-} from './QuickstartPipelineMetrics';
 import { QuickstartTranscriptPanel } from './QuickstartTranscriptPanel';
 import type { ConversationComponentProps } from '@/types/conversation';
+import type { QuickstartAgentMetric } from './QuickstartPipelineMetrics';
+
+// LabQuest imports
+import { LabHUD } from './LabHUD';
+import { INITIAL_STATE, LabState, addMemoryEvent } from '@/lib/labState';
+
+const Lab3D = dynamic(() => import('./Lab3D'), { ssr: false });
+
 
 // Cap the displayed issues list to avoid overwhelming the UI during a cascade of errors.
 const MAX_CONNECTION_ISSUES = 6;
@@ -100,7 +103,6 @@ export default function ConversationComponent({
   const remoteUsers = useRemoteUsers();
   const [isEnabled, setIsEnabled] = useState(true);
   const [isAgentConnected, setIsAgentConnected] = useState(false);
-  const [isConnectionDetailsOpen, setIsConnectionDetailsOpen] = useState(false);
 
   // Tracks granular RTC connection state for the status dot.
   // Agora states: DISCONNECTED | CONNECTING | CONNECTED | DISCONNECTING | RECONNECTING
@@ -130,13 +132,6 @@ export default function ConversationComponent({
       return [issue, ...prev].slice(0, MAX_CONNECTION_ISSUES);
     });
   }, []);
-
-  // Auto-open details panel as soon as a new issue is recorded.
-  useEffect(() => {
-    if (connectionIssues.length > 0) {
-      setIsConnectionDetailsOpen(true);
-    }
-  }, [connectionIssues.length]);
 
   // StrictMode guard: delay `useJoin`'s ready flag until after the fake-unmount
   // cycle completes. React StrictMode fires cleanup synchronously before any
@@ -398,29 +393,7 @@ export default function ConversationComponent({
     setConnectionState(curState);
   });
 
-  const connectionSeverity = useMemo<'normal' | 'warning' | 'error'>(() => {
-    // RTC transport problems take precedence; otherwise derive severity from captured issues.
-    if (
-      connectionState === 'DISCONNECTED' ||
-      connectionState === 'DISCONNECTING'
-    ) {
-      return 'error';
-    }
-    if (
-      connectionState === 'CONNECTING' ||
-      connectionState === 'RECONNECTING'
-    ) {
-      return 'warning';
-    }
-    if (connectionIssues.length === 0) {
-      return 'normal';
-    }
-    return connectionIssues.some(
-      (issue) => getConversationIssueSeverity(issue) === 'error',
-    )
-      ? 'error'
-      : 'warning';
-  }, [connectionState, connectionIssues]);
+
 
   const visualizerState = useMemo(
     () =>
@@ -464,65 +437,367 @@ export default function ConversationComponent({
 
   useClientEvent(client, 'token-privilege-will-expire', handleTokenWillExpire);
 
+  // --- LabQuest Game State & Event Handlers ---
+  const [labState, setLabState] = useState<LabState>(INITIAL_STATE);
+  const [selectedTool, setSelectedTool] = useState<'litmus' | 'dropper' | null>(null);
+
+  const sendAgentAction = useCallback(
+    async (text: string) => {
+      if (!agoraData.agentId) return;
+      try {
+        await fetch('/api/agent-action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            agentId: agoraData.agentId,
+            text,
+            channelName: agoraData.channel,
+          }),
+        });
+      } catch (err) {
+        console.error('Failed to trigger agent action:', err);
+      }
+    },
+    [agoraData.agentId, agoraData.channel]
+  );
+
+  const handleWearGoggles = useCallback(async () => {
+    setLabState((prev) => {
+      const updatedMemory = addMemoryEvent(
+        prev.sessionMemory,
+        'Wore safety goggles before starting chemical experiments',
+        'safety'
+      );
+      return {
+        ...prev,
+        xp: prev.xp + 20,
+        experimentOne: {
+          ...prev.experimentOne,
+          safetyGogglesWorn: true,
+        },
+        sessionMemory: updatedMemory,
+      };
+    });
+    await sendAgentAction(
+      '[SYSTEM UPDATE: The student just put on their safety goggles. Acknowledge this encouragingly and tell them they can now select the litmus paper to test the samples.]'
+    );
+  }, [sendAgentAction]);
+
+  const handleSafetyWarning = useCallback(async (sample: string) => {
+    setLabState((prev) => {
+      const updatedMemory = addMemoryEvent(
+        prev.sessionMemory,
+        `Attempted to touch Sample ${sample} without wearing safety goggles`,
+        'safety',
+        true
+      );
+      return {
+        ...prev,
+        sessionMemory: updatedMemory,
+      };
+    });
+    await sendAgentAction(
+      `[SYSTEM UPDATE: The student attempted to touch Sample ${sample} without wearing safety goggles! Intervene immediately, warn them about laboratory safety, and tell them to wear safety goggles first.]`
+    );
+  }, [sendAgentAction]);
+
+  const handleTestSample = useCallback(async (sample: 'A' | 'B') => {
+    if (sample === 'A') {
+      setLabState((prev) => {
+        const updatedMemory = addMemoryEvent(
+          prev.sessionMemory,
+          'Tested Sample A: Litmus paper turned red (acidic)',
+          'discovery'
+        );
+        return {
+          ...prev,
+          xp: prev.xp + 50,
+          experimentOne: {
+            ...prev.experimentOne,
+            sampleATested: true,
+            sampleAResult: 'acidic',
+          },
+          sessionMemory: updatedMemory,
+        };
+      });
+      await sendAgentAction(
+        '[SYSTEM UPDATE: The student tested Sample A. The blue litmus paper turned RED! Ask them what this indicates about Sample A, but do not give the answer away.]'
+      );
+    } else {
+      setLabState((prev) => {
+        const updatedMemory = addMemoryEvent(
+          prev.sessionMemory,
+          'Tested Sample B: Litmus paper stayed blue (not acidic)',
+          'discovery'
+        );
+        return {
+          ...prev,
+          xp: prev.xp + 50,
+          experimentOne: {
+            ...prev.experimentOne,
+            sampleBTested: true,
+            sampleBResult: 'not_acidic',
+          },
+          sessionMemory: updatedMemory,
+        };
+      });
+      await sendAgentAction(
+        '[SYSTEM UPDATE: The student tested Sample B. The blue litmus paper stayed blue (no change). Suggest they compare the result of Sample A and Sample B.]'
+      );
+    }
+  }, [sendAgentAction]);
+
+  const handleSolveExperimentOne = useCallback(async () => {
+    setLabState((prev) => {
+      if (prev.experimentOne.completed) return prev;
+      const updatedMemory = addMemoryEvent(
+        prev.sessionMemory,
+        'Correctly identified Sample A as the acid',
+        'action'
+      );
+      return {
+        ...prev,
+        xp: prev.xp + 100,
+        currentExperiment: 2,
+        experimentOne: {
+          ...prev.experimentOne,
+          completed: true,
+        },
+        sessionMemory: updatedMemory,
+      };
+    });
+    await sendAgentAction(
+      '[SYSTEM UPDATE: The student correctly identified Sample A as acidic (+100 XP awarded). Experiment 1 is complete! Transition the table to Experiment 2: Complete the Circuit. Introduce the circuit components (battery, bulb, wires, switch) and recall what happened in Experiment 1 (safety mistake or success).]'
+    );
+  }, [sendAgentAction]);
+
+  const handleToggleCircuitElement = useCallback(async (element: 'battery' | 'bulb' | 'wires' | 'switch') => {
+    setLabState((prev) => {
+      const nextExpTwo = { ...prev.experimentTwo };
+      let xpEarned = 0;
+      let note = '';
+
+      if (element === 'battery') {
+        if (!nextExpTwo.batteryConnected) {
+          xpEarned = 10;
+          note = 'Connected battery to the circuit';
+        }
+        nextExpTwo.batteryConnected = !nextExpTwo.batteryConnected;
+      } else if (element === 'bulb') {
+        if (!nextExpTwo.bulbConnected) {
+          xpEarned = 10;
+          note = 'Connected bulb socket to the circuit';
+        }
+        nextExpTwo.bulbConnected = !nextExpTwo.bulbConnected;
+      } else if (element === 'wires') {
+        if (!nextExpTwo.circuitComplete) {
+          xpEarned = 50;
+          note = 'Connected wires to establish complete electrical path';
+        }
+        nextExpTwo.circuitComplete = !nextExpTwo.circuitComplete;
+      } else if (element === 'switch') {
+        nextExpTwo.switchOn = !nextExpTwo.switchOn;
+        note = nextExpTwo.switchOn ? 'Toggled switch to ON' : 'Toggled switch to OFF';
+      }
+
+      // Check if circuit is complete and switch turned on
+      const isCircuitFullyComplete = nextExpTwo.batteryConnected && nextExpTwo.bulbConnected && nextExpTwo.circuitComplete;
+      const isLit = isCircuitFullyComplete && nextExpTwo.switchOn;
+
+      let updatedMemory = prev.sessionMemory;
+      if (note) {
+        updatedMemory = addMemoryEvent(updatedMemory, note, 'action');
+      }
+
+      if (isLit) {
+        updatedMemory = addMemoryEvent(updatedMemory, 'Bulb lit up successfully!', 'discovery');
+        xpEarned += 100;
+        sendAgentAction(
+          '[SYSTEM UPDATE: The student successfully completed the circuit and the bulb lit up! Ask them to explain why it only works when there is a complete path. Do not explain it for them.]'
+        );
+      } else if (element === 'switch' && nextExpTwo.switchOn && !isCircuitFullyComplete) {
+        updatedMemory = addMemoryEvent(updatedMemory, 'Toggled switch but bulb did not light (incomplete path)', 'safety', true);
+        sendAgentAction(
+          `[SYSTEM UPDATE: The student turned on the switch, but the bulb remained dark. Connection status: batteryConnected=${nextExpTwo.batteryConnected}, bulbConnected=${nextExpTwo.bulbConnected}, pathConnected=${nextExpTwo.circuitComplete}. Ask them to find the missing path component.]`
+        );
+      }
+
+      return {
+        ...prev,
+        xp: prev.xp + xpEarned,
+        experimentTwo: nextExpTwo,
+        sessionMemory: updatedMemory,
+      };
+    });
+  }, [sendAgentAction]);
+
+  const handleSolveExperimentTwo = useCallback(async () => {
+    setLabState((prev) => {
+      if (prev.experimentTwo.completed) return prev;
+      const updatedMemory = addMemoryEvent(
+        prev.sessionMemory,
+        'Explained electrical flow and completed both experiments!',
+        'action'
+      );
+      return {
+        ...prev,
+        xp: prev.xp + 200,
+        isLabComplete: true,
+        experimentTwo: {
+          ...prev.experimentTwo,
+          completed: true,
+        },
+        sessionMemory: updatedMemory,
+      };
+    });
+    await sendAgentAction(
+      '[SYSTEM UPDATE: The student explained the circuit correctly (+200 XP awarded). Both experiments are complete! Congratulate them on graduating LabQuest and tell them to check their final report on the screen.]'
+    );
+  }, [sendAgentAction]);
+
+  const handleSelectExperiment = useCallback(async (exp: 1 | 2) => {
+    setLabState((prev) => ({
+      ...prev,
+      currentExperiment: exp,
+    }));
+    await sendAgentAction(
+      `[SYSTEM UPDATE: The student manually switched to Experiment ${exp === 1 ? '1: Identify the Acid' : '2: Complete the Circuit'}. Lumi should acknowledge this transition and prompt the student appropriately based on the selected experiment's goals.]`
+    );
+  }, [sendAgentAction]);
+
+  const handleReset = useCallback(async () => {
+    setLabState(INITIAL_STATE);
+    await sendAgentAction(
+      '[SYSTEM UPDATE: The lab has been reset. Introduce yourself as Lumi again and ask the student if they are ready to begin.]'
+    );
+  }, [sendAgentAction]);
+
+  const handleAddMessage = useCallback(async (msg: string) => {
+    await sendAgentAction(msg);
+  }, [sendAgentAction]);
+
+  // Transcript monitoring for verbal confirmation of correctness
+  useEffect(() => {
+    if (transcript.length === 0) return;
+    const lastItem = transcript[transcript.length - 1];
+
+    if (lastItem.status !== TurnStatus.END && lastItem.status !== TurnStatus.INTERRUPTED) {
+      return;
+    }
+
+    const text = (lastItem.text || '').toLowerCase();
+    const isLumi = lastItem.uid === agentUID;
+
+    if (isLumi) {
+      // Check Experiment 1 correct response
+      if (labState.currentExperiment === 1 && !labState.experimentOne.completed && labState.experimentOne.sampleATested) {
+        if (
+          text.includes('correct') ||
+          text.includes('perfect') ||
+          text.includes('exactly') ||
+          text.includes('spot on') ||
+          text.includes('right') ||
+          text.includes('acidic')
+        ) {
+          handleSolveExperimentOne();
+        }
+      }
+
+      // Check Experiment 2 correct response
+      if (labState.currentExperiment === 2 && !labState.experimentTwo.completed && labState.experimentTwo.switchOn && labState.experimentTwo.batteryConnected && labState.experimentTwo.bulbConnected && labState.experimentTwo.circuitComplete) {
+        if (
+          text.includes('correct') ||
+          text.includes('perfect') ||
+          text.includes('exactly') ||
+          text.includes('spot on') ||
+          text.includes('congrats') ||
+          text.includes('complete') ||
+          text.includes('finished') ||
+          text.includes('bulb lit')
+        ) {
+          handleSolveExperimentTwo();
+        }
+      }
+    }
+  }, [transcript, labState, agentUID, handleSolveExperimentOne, handleSolveExperimentTwo]);
+
   const handleEndConversation = useCallback(async () => {
     onEndConversation();
   }, [onEndConversation]);
 
   return (
-    <QuickstartConversationLayout
-      statusPanel={
-        <ConnectionStatusPanel
-          connectionState={connectionState}
-          connectionSeverity={connectionSeverity}
-          connectionIssues={connectionIssues}
-          isOpen={isConnectionDetailsOpen}
-          onToggle={() => setIsConnectionDetailsOpen((open) => !open)}
+    <div className="relative flex flex-col w-full h-full min-h-screen bg-slate-950 text-white overflow-hidden">
+      {/* 3D Lab Canvas */}
+      <div className="absolute inset-0 z-0 pointer-events-auto">
+        <Lab3D
+          state={labState}
+          visualizerState={visualizerState}
+          onWearGoggles={handleWearGoggles}
+          onSelectTool={setSelectedTool}
+          selectedTool={selectedTool}
+          onTestSample={handleTestSample}
+          onSafetyWarning={handleSafetyWarning}
+          onToggleCircuitElement={handleToggleCircuitElement}
         />
-      }
-      pipelineMetrics={<QuickstartPipelineMetrics metrics={agentMetrics} />}
-      transcriptPanel={
-        <QuickstartTranscriptPanel
-          messageList={messageList}
-          currentInProgressMessage={currentInProgressMessage}
-          agentUID={agentUID}
-        />
-      }
-      visualizer={
-        <div
-          className="relative flex h-full min-h-[20rem] w-full max-w-4xl items-center justify-center"
-          role="region"
-          aria-label="AI agent status visualization"
-        >
-          <AgentVisualizer state={visualizerState} size="lg" />
-          {remoteUsers.map((user) => (
-            <div key={user.uid} className="hidden">
-              <RemoteUser user={user} />
-            </div>
-          ))}
+      </div>
+
+      {/* LabHUD Layout */}
+      <LabHUD
+        state={labState}
+        connectionState={connectionState}
+        isAgentConnected={isAgentConnected}
+        visualizerState={visualizerState}
+        transcriptPanel={
+          <QuickstartTranscriptPanel
+            messageList={messageList}
+            currentInProgressMessage={currentInProgressMessage}
+            agentUID={agentUID}
+          />
+        }
+        onReset={handleReset}
+        onManualSolve={
+          labState.currentExperiment === 1
+            ? handleSolveExperimentOne
+            : handleSolveExperimentTwo
+        }
+        onCompleteCircuitPath={() => handleToggleCircuitElement('wires')}
+        onAddMessage={handleAddMessage}
+        onSelectExperiment={handleSelectExperiment}
+      />
+
+      {/* Centered Voice Controls Drawer */}
+      <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 pointer-events-auto flex items-center gap-4 bg-slate-950/90 border border-cyan-500/20 px-5 py-2.5 rounded-full backdrop-blur shadow-2xl">
+        <div className="conversation-mic-host flex items-center justify-center">
+          <MicButtonWithVisualizer
+            isEnabled={isEnabled}
+            setIsEnabled={setIsEnabled}
+            track={localMicrophoneTrack}
+            onToggle={handleMicToggle}
+            className="overflow-visible"
+            aria-label={isEnabled ? 'Mute microphone' : 'Unmute microphone'}
+            enabledColor="hsl(var(--primary))"
+            disabledColor="hsl(var(--destructive))"
+          />
         </div>
-      }
-      controls={
-        <div
-          className="mx-auto flex w-fit items-center gap-3 rounded-full border border-border bg-card/80 px-4 py-2 backdrop-blur-md"
-          role="group"
-          aria-label="Audio controls"
+        <MicrophoneSelector localMicrophoneTrack={localMicrophoneTrack} />
+
+        <div className="w-[1px] h-6 bg-cyan-500/20" />
+
+        <button
+          onClick={handleEndConversation}
+          className="bg-rose-950/60 hover:bg-rose-900 border border-rose-500/30 text-rose-300 text-xs font-semibold px-4 py-2 rounded-full transition-all tracking-wider uppercase"
         >
-          <div className="conversation-mic-host flex items-center justify-center">
-            <MicButtonWithVisualizer
-              isEnabled={isEnabled}
-              setIsEnabled={setIsEnabled}
-              track={localMicrophoneTrack}
-              onToggle={handleMicToggle}
-              className="overflow-visible"
-              aria-label={isEnabled ? 'Mute microphone' : 'Unmute microphone'}
-              enabledColor="hsl(var(--primary))"
-              disabledColor="hsl(var(--destructive))"
-            />
-          </div>
-          <MicrophoneSelector localMicrophoneTrack={localMicrophoneTrack} />
+          Exit Lab
+        </button>
+      </div>
+
+      {/* Remote sound output users */}
+      {remoteUsers.map((user) => (
+        <div key={user.uid} className="hidden">
+          <RemoteUser user={user} />
         </div>
-      }
-      onEndConversation={handleEndConversation}
-    />
+      ))}
+    </div>
   );
+
 }
